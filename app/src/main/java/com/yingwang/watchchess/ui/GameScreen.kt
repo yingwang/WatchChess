@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -57,6 +58,10 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -76,8 +81,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.wear.compose.material.Button
-import androidx.wear.compose.material.ButtonDefaults
 import androidx.wear.compose.foundation.lazy.AutoCenteringParams
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumnDefaults
@@ -108,8 +111,9 @@ import kotlin.math.sqrt
 
 // ── Colors ─────────────────────────────────────────────────────────────────
 
-private val BoardBg = Color(0xFFF0EDE3)
-private val GridColor = Color(0xFF52675F)
+private val BoardBg = Color(0xFFF1EDE3)
+// 格线用中性的暖灰，不再带青绿：界面换成「甲 · 纯黑清简」之后，青绿只会跟蓝色的光标打架。
+private val GridColor = Color(0xFF6F6A60)
 // 两方棋子照象棋的老规矩：同一种浅色子面，红方朱砂字，黑方墨字，字外各勾一道同色圈。
 // 1.0.6 曾把两方改成墨青浅子与深蓝深子，殿下 2026-09-26 看了说不像象棋，要「白底黑字、
 // 白底红字」。子面比棋盘略暖一些，再垫一圈很淡的影子，免得浅子融进象牙白的盘里。
@@ -117,30 +121,39 @@ private val PieceFace = Color(0xFFFFF8E8)
 private val PieceShadow = Color(0x2A000000)
 private val RedPiece = Color(0xFFB8322A)
 private val BlackPiece = Color(0xFF1E2326)
-private val SelectedRing = Color(0xFF257B65)
-private val LegalDot = Color(0xAA257B65)
-private val OpponentMoveColor = Color(0xFF1B6BFF)
-private val OwnMoveColor = Color(0xFF257B65)
-private val CursorRing = Color(0xFF257B65)
+// 手表一系用蓝（2026-12-06 定的设计语言，界面选了「甲 · 纯黑清简」）：光标、选中、落点、
+// 自己那一步都是同一种蓝；对方刚走的那一步换成琥珀，跟蓝色一眼分得开。
+private val Accent = Color(0xFF5B8AF8)
+private val SelectedRing = Accent
+private val LegalDot = Color(0xB35B8AF8)
+private val OpponentMoveColor = Color(0xFFE0A33A)
+private val OwnMoveColor = Accent
+private val CursorRing = Accent
 
 // 菜单一套青瓷色。殿下 2026-09-20 选的方向：底色是很深的墨青，按钮同色系里稍亮一档，
 // 描一道极细的浅线，当前选中的那一个填汝窑那种偏灰的蓝绿。
 // 红方黑方不再各配红黑两色，她说了「不用特意用红色黑色，都按钮就是同一」，所以整套
 // 界面里按钮只有两副长相：寻常的和选中的。棋盘本身不动，木色照旧。
-private val MenuBg = Color(0xFF0E1614)
-private val BtnFill = Color(0xFF1C2926)
-private val BtnEdge = Color(0x33A9CFC8)
-private val BtnText = Color(0xFFE8EFED)
-private val BtnTextOff = Color(0xFF5B6B68)
-private val Celadon = Color(0xFF7FA8A0)
-private val CeladonText = Color(0xFF0B1211)
-private val MenuHeading = Color(0xFF9CC3BB)
+//
+// 2026-12-06 换成「甲 · 纯黑清简」：底色纯黑，菜单后面不再透出棋盘；按钮是深蓝灰的圆角卡片，
+// 不描边，名字靠左、当前的值靠右；要紧的那一个（继续、继续下、再来一局、知道了、当前难度）
+// 填蓝色渐变。殿下从三种样稿里挑的这一种，样稿在 .work/design-language-1206/watch-ui-v1.png。
+private val MenuBg = Color(0xFF000000)
+private val BtnFill = Color(0xFF1C2230)
+private val BtnText = Color(0xFFE9EDF5)
+private val BtnTextOff = Color(0xFF5C6475)
+private val BtnValue = Color(0xFF8EA9F5)
+private val PrimaryTop = Color(0xFF5B8AF8)
+private val PrimaryBottom = Color(0xFF2B42B5)
+private val PrimaryText = Color(0xFFFFFFFF)
+private val MenuHeading = Color(0xFFB4BED6)
+private val MenuDim = Color(0xFF8B93A7)
 
 // 按钮占屏宽的比例。表是圆的，越往上下两端可用的宽度越窄，通栏的按钮排到最下面
 // 左右两角就被圆边切掉，殿下 2026-09-20 看见的正是这个。收到这个比例再配上药丸形的
 // 圆角，最下面那一个也进得来。
 private const val BTN_WIDTH = 0.76f
-private val BTN_HEIGHT = 34.dp
+private val BTN_HEIGHT = 36.dp
 // 文字行的宽度上限。铺满屏宽的那几行在圆屏上端会被切掉首尾字符，见 CenteredLine。
 private const val CONTENT_WIDTH = 0.86f
 
@@ -197,7 +210,7 @@ private const val GAME_OVER_SHEET_DELAY_MS = 1500L
  * 或者转表冠时手掌擦一下屏幕，这一步就直接走出去了。
  */
 private const val PICK_TAP_GUARD_MS = 300L
-private val ClockColor = Color(0xFFB5CCC4)
+private val ClockColor = Color(0xFF8B93A7)
 private const val PREF_BGM_ON = "bgm_on"
 private const val PREF_SFX_ON = "sfx_on"
 
@@ -1098,33 +1111,52 @@ private fun WatchButton(
     onClick: () -> Unit,
     enabled: Boolean = true,
     selected: Boolean = false,
+    /** 靠右显示的当前值，例如声音开着哪几样；没有就只写名字。 */
+    value: String? = null,
 ) {
-    Button(
-        onClick = onClick,
-        enabled = enabled,
+    // 不再用 Wear 的 Button：它把高度撑到 52dp，一屏只放得下两个半，殿下 2026-12-06 看了新样子说
+    // 「按钮可以紧凑一点」。改成自己画的卡片，高度以 BTN_HEIGHT 为下限，字号调大时仍随字长高。
+    val shape = RoundedCornerShape(50)
+    Box(
+        contentAlignment = Alignment.CenterStart,
         modifier = Modifier
             .fillMaxWidth(BTN_WIDTH)
             .heightIn(min = BTN_HEIGHT)
-            .border(1.dp, if (selected) Color.Transparent else BtnEdge, RoundedCornerShape(50)),
-        colors = ButtonDefaults.buttonColors(
-            backgroundColor = if (selected) Celadon else BtnFill,
-            disabledBackgroundColor = BtnFill,
-        ),
-        shape = RoundedCornerShape(50),
+            .clip(shape)
+            .then(
+                if (selected) Modifier.background(Brush.verticalGradient(listOf(PrimaryTop, PrimaryBottom)), shape)
+                else Modifier.background(BtnFill, shape)
+            )
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
     ) {
-        Text(
-            label,
-            color = when {
-                !enabled -> BtnTextOff
-                selected -> CeladonText
-                else -> BtnText
-            },
-            fontSize = 13.sp,
-            textAlign = TextAlign.Center,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-        )
+        val textColor = when {
+            !enabled -> BtnTextOff
+            selected -> PrimaryText
+            else -> BtnText
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 7.dp),
+        ) {
+            Text(
+                label,
+                color = textColor,
+                fontSize = 13.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (value != null) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    value,
+                    color = if (selected) Color(0xFFDCE6FF) else if (enabled) BtnValue else BtnTextOff,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 
@@ -1181,7 +1213,7 @@ private fun InGameMenu(
         )
         Scaffold(positionIndicator = { PositionIndicator(scalingLazyListState = listState) }) {
             Box(
-                Modifier.fillMaxSize().background(Color(0xF0000000)).clickable { onDismiss() },
+                Modifier.fillMaxSize().background(MenuBg).clickable { onDismiss() },
                 contentAlignment = Alignment.Center,
             ) {
                 ScalingLazyColumn(
@@ -1209,11 +1241,11 @@ private fun InGameMenu(
                                     CenteredLine(diffName, MenuHeading, 13.sp)
                                     CenteredLine(
                                         stringResource(R.string.clock_moves, min, sec, moveCount + 1),
-                                        Color(0xAAFFFFFF), 11.sp,
+                                        MenuDim, 11.sp,
                                     )
                                 }
                             }
-                            item { WatchButton(stringResource(R.string.menu_resume), onDismiss) }
+                            item { WatchButton(stringResource(R.string.menu_resume), onDismiss, selected = true) }
                             item { WatchButton(stringResource(R.string.menu_undo), onUndo, enabled = canUndo) }
                             item(key = NEW_GAME_KEY) {
                                 WatchButton(stringResource(R.string.menu_new_game), {
@@ -1225,13 +1257,24 @@ private fun InGameMenu(
                                     }
                                 })
                             }
-                            item { WatchButton(stringResource(R.string.menu_sound_settings), { page = MenuPage.SOUND }) }
+                            item {
+                                // 声音这一项靠右写着现在开着哪几样，不必点进去才知道。
+                                val soundValue = stringResource(
+                                    when {
+                                        bgmOn && sfxOn -> R.string.state_on
+                                        bgmOn -> R.string.sound_music
+                                        sfxOn -> R.string.sound_effects
+                                        else -> R.string.state_off
+                                    }
+                                )
+                                WatchButton(stringResource(R.string.menu_sound_settings), { page = MenuPage.SOUND }, value = soundValue)
+                            }
                             item { WatchButton(stringResource(R.string.menu_help), onHelp) }
                         }
                         MenuPage.SOUND -> {
                             item { CenteredLine(stringResource(R.string.menu_sound_settings), MenuHeading, 13.sp) }
-                            item { WatchButton(stringResource(R.string.menu_music, stringResource(if (bgmOn) R.string.state_on else R.string.state_off)), onToggleBgm) }
-                            item { WatchButton(stringResource(R.string.menu_sound, stringResource(if (sfxOn) R.string.state_on else R.string.state_off)), onToggleSfx) }
+                            item { WatchButton(stringResource(R.string.sound_music), onToggleBgm, value = stringResource(if (bgmOn) R.string.state_on else R.string.state_off)) }
+                            item { WatchButton(stringResource(R.string.sound_effects), onToggleSfx, value = stringResource(if (sfxOn) R.string.state_on else R.string.state_off)) }
                             item { WatchButton(stringResource(R.string.menu_back), { page = MenuPage.MAIN }) }
                         }
                         MenuPage.CONFIRM_NEW -> {
@@ -1239,10 +1282,10 @@ private fun InGameMenu(
                             item {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     CenteredLine(stringResource(R.string.new_game_confirm), MenuHeading, 13.sp)
-                                    CenteredLine(stringResource(R.string.new_game_lost), Color(0xAAFFFFFF), 11.sp)
+                                    CenteredLine(stringResource(R.string.new_game_lost), MenuDim, 11.sp)
                                 }
                             }
-                            item { WatchButton(stringResource(R.string.new_game_keep), onDismiss) }
+                            item { WatchButton(stringResource(R.string.new_game_keep), onDismiss, selected = true) }
                             item { WatchButton(stringResource(R.string.menu_new_game), onNewGame) }
                         }
                     }
@@ -1276,7 +1319,7 @@ private fun GameOverSheet(title: String, detail: String, onPlayAgain: () -> Unit
     LaunchedEffect(Unit) { focus.requestFocus() }
 
     Scaffold(positionIndicator = { PositionIndicator(scalingLazyListState = listState) }) {
-        Box(Modifier.fillMaxSize().background(Color(0xE6000000)), contentAlignment = Alignment.Center) {
+        Box(Modifier.fillMaxSize().background(Color(0xF2000000)), contentAlignment = Alignment.Center) {
             ScalingLazyColumn(
                 state = listState,
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -1295,7 +1338,7 @@ private fun GameOverSheet(title: String, detail: String, onPlayAgain: () -> Unit
                 item {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CenteredLine(title, Color.White, 18.sp)
-                        if (detail.isNotEmpty()) CenteredLine(detail, Color(0xAAFFFFFF), 11.sp)
+                        if (detail.isNotEmpty()) CenteredLine(detail, MenuDim, 11.sp)
                     }
                 }
                 item { WatchButton(stringResource(R.string.gameover_play_again), onPlayAgain, selected = true) }
@@ -1346,7 +1389,7 @@ private fun HelpOverlay(onDismiss: () -> Unit) {
 
     Scaffold(positionIndicator = { PositionIndicator(scalingLazyListState = listState) }) {
         Box(
-            Modifier.fillMaxSize().background(Color(0xF7000000)).clickable { onDismiss() },
+            Modifier.fillMaxSize().background(MenuBg).clickable { onDismiss() },
             contentAlignment = Alignment.Center,
         ) {
             ScalingLazyColumn(
@@ -1376,11 +1419,11 @@ private fun HelpOverlay(onDismiss: () -> Unit) {
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
-                        HelpLine(stringResource(R.string.help_cancel), Color(0x99FFFFFF), 11.sp)
-                        HelpLine(stringResource(R.string.help_menu), Color(0x99FFFFFF), 11.sp)
+                        HelpLine(stringResource(R.string.help_cancel), MenuDim, 11.sp)
+                        HelpLine(stringResource(R.string.help_menu), MenuDim, 11.sp)
                     }
                 }
-                item { WatchButton(stringResource(R.string.help_got_it), onDismiss) }
+                item { WatchButton(stringResource(R.string.help_got_it), onDismiss, selected = true) }
             }
         }
     }
@@ -1506,7 +1549,7 @@ private class BoardPaints {
 }
 
 private fun DrawScope.drawBoard(ox: Float, oy: Float, c: Float, p: android.graphics.Paint) {
-    drawRect(BoardBg, Offset(ox - c * 0.48f, oy - c * 0.48f), Size(c * 8 + c * 0.96f, c * 9 + c * 0.96f))
+    drawRoundRect(BoardBg, Offset(ox - c * 0.48f, oy - c * 0.48f), Size(c * 8 + c * 0.96f, c * 9 + c * 0.96f), CornerRadius(c * 0.22f))
     for (r in 0..9) drawLine(GridColor, Offset(ox, oy + r * c), Offset(ox + 8 * c, oy + r * c), 1.2f)
     for (col in 0..8) {
         val x = ox + col * c
@@ -1517,7 +1560,7 @@ private fun DrawScope.drawBoard(ox: Float, oy: Float, c: Float, p: android.graph
     drawLine(GridColor, Offset(ox + 5 * c, oy), Offset(ox + 3 * c, oy + 2 * c), 1f)
     drawLine(GridColor, Offset(ox + 3 * c, oy + 7 * c), Offset(ox + 5 * c, oy + 9 * c), 1f)
     drawLine(GridColor, Offset(ox + 5 * c, oy + 7 * c), Offset(ox + 3 * c, oy + 9 * c), 1f)
-    p.color = 0xFF52675F.toInt(); p.textSize = c * 0.34f
+    p.color = GridColor.toArgb(); p.textSize = c * 0.34f
     val ry = oy + 4.5f * c + c * 0.12f
     drawContext.canvas.nativeCanvas.drawText("楚河", ox + 2 * c, ry, p)
     drawContext.canvas.nativeCanvas.drawText("漢界", ox + 6 * c, ry, p)
@@ -1620,19 +1663,24 @@ private fun DrawScope.drawCaptured(ox: Float, c: Float, captured: List<Piece>, t
     if (captured.isEmpty()) return
     val cx = size.width / 2f
     val cy = size.height / 2f
-    val radius = size.width / 2f
     val r = c * 0.30f                       // 小一号，够看清字就行
     val step = r * 2.1f
+    // 2026-12-06 改成「甲」：吃掉的子不再竖成一列，而是贴着圆屏的边排成一道弧，离表圈一样远。
+    // 圆是 radius，子的圆心走在 rr 上；棋盘木底外缘在 boardLeft、boardRight。
+    val radius = size.width / 2f
+    // 离表圈再让出几像素：贴得太紧，表圈的金属边会吃掉子的外缘。
+    val rr = radius - r - c * 0.22f
+    val boardLeft = ox - c * 0.48f
+    val boardRight = ox + 8 * c + c * 0.48f
 
     for ((side, colour) in listOf(PieceColor.BLACK to BlackPiece, PieceColor.RED to RedPiece)) {
         val list = captured.filter { it.color == side }
         if (list.isEmpty()) continue
-        // 黑子摆左边，红子摆右边
-        val x = if (side == PieceColor.BLACK) (ox - c * 0.48f) / 2f else size.width - (size.width - (ox + 8 * c + c * 0.48f)) / 2f
-        // 这个横坐标上圆屏还剩多少高度
-        val halfSpan = kotlin.math.sqrt((radius * radius - (x - cx) * (x - cx)).coerceAtLeast(0f)) - r
-        if (halfSpan <= 0f) continue
-        val fits = ((halfSpan * 2f) / step).toInt().coerceAtLeast(1)
+        // 弧上能用的竖直范围：子的内缘不能压到棋盘上
+        val gap = if (side == PieceColor.BLACK) cx - boardLeft + r + 1f else boardRight - cx + r + 1f
+        val halfSpan = kotlin.math.sqrt((rr * rr - gap * gap).coerceAtLeast(0f))
+        if (halfSpan <= 0f && rr < gap) continue
+        val fits = ((halfSpan * 2f) / step).toInt().plus(1).coerceAtLeast(1)
         val shown = list.takeLast(fits)     // 装不下就留最近被吃的那些
         val top = cy - (shown.size - 1) * step / 2f
 
@@ -1645,6 +1693,8 @@ private fun DrawScope.drawCaptured(ox: Float, c: Float, captured: List<Piece>, t
         val fm = tp.fontMetrics
         for ((i, piece) in shown.withIndex()) {
             val y = top + i * step
+            val dx = kotlin.math.sqrt((rr * rr - (y - cy) * (y - cy)).coerceAtLeast(0f))
+            val x = if (side == PieceColor.BLACK) cx - dx else cx + dx
             drawCircle(PieceFace, r, Offset(x, y))
             drawCircle(colour, r, Offset(x, y), style = Stroke(1.2f))
             drawContext.canvas.nativeCanvas.drawText(
@@ -1746,7 +1796,7 @@ private fun DrawScope.drawStatusLines(
     // （0.7 × 0.4 约等于 0.46 × 0.6）。不放低的话，系统字号调到最大时「Beginner · thinking」
     // 收到下限仍比弦长宽，两头会探到圆外。
     val minScale = 0.4f
-    drawTextFitted(topLabel, 0f, boardTop - boardPad, paint(if (topHighlight) 0xFFE5D3A0.toInt() else 0xFFB5CCC4.toInt()), round, minScale)
+    drawTextFitted(topLabel, 0f, boardTop - boardPad, paint(if (topHighlight) 0xFFE5C07B.toInt() else 0xFFF2F4F8.toInt()), round, minScale)
     drawTextFitted(bottomLabel, boardTop + boardHeight + boardPad, size.height, paint(bottomColor), round, minScale)
 }
 
@@ -1775,7 +1825,7 @@ private fun DrawScope.drawMoveMarker(ox: Float, oy: Float, c: Float, move: Move?
 
 private fun DrawScope.drawCheckGlow(ox: Float, oy: Float, c: Float, board: Board, flipped: Boolean) {
     val g = board.getAllPieces().find { it.type == PieceType.GENERAL && it.color == board.currentPlayer } ?: return
-    drawCircle(Color(0x99C18B35), c * 0.52f, Offset(ox + flipCol(g.position.col, flipped) * c, oy + flipRow(g.position.row, flipped) * c), style = Stroke(3f))
+    drawCircle(Color(0xCCE5484D), c * 0.52f, Offset(ox + flipCol(g.position.col, flipped) * c, oy + flipRow(g.position.row, flipped) * c), style = Stroke(3f))
 }
 
 /**

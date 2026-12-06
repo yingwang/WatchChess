@@ -1,0 +1,3 @@
+Pure black screens, dark slate rounded menu cards (name left, setting right). Blue key buttons, cursor & selection; amber last opponent move. Captured pieces arc along the rim; larger status/timer text, clearer capture targets.
+
+No "Thinking" delay on launch; quick taps won't move by mistake. End screen waits on the last move; New Game skips asking. Centered New Game & Sound, one-screen Help, quieter voice, new icon; music yields to other apps.
