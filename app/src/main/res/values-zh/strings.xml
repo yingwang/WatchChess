@@ -15,8 +15,6 @@
     <string name="clock_moves">%1$d:%2$02d · 第%3$d手</string>
 
     <string name="menu_undo">悔棋</string>
-    <string name="menu_music">音乐 %1$s</string>
-    <string name="menu_sound">音效 %1$s</string>
     <string name="menu_new_game">新局</string>
     <string name="menu_resume">继续</string>
     <string name="menu_sound_settings">声音</string>
@@ -41,6 +39,8 @@
     <string name="side_black">执黑</string>
     <string name="state_on">已开启</string>
     <string name="state_off">已关闭</string>
+    <string name="sound_music">音乐</string>
+    <string name="sound_effects">音效</string>
 
     <string name="result_red_wins">红胜</string>
     <string name="result_black_wins">黑胜</string>
