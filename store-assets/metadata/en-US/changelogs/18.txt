@@ -1,0 +1,3 @@
+Play right on launch without the "Thinking" delay. Status and timer text are larger, capturable pieces are clearer, and quick taps after selecting a piece won't move by mistake. The end screen waits briefly so you see the last move, and New Game skips asking again.
+
+New Game and Sound pages center on the round display, and Help fits on one screen. Voice callouts are quieter, music yields to other apps, and there's a new icon.
