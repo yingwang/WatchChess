@@ -51,11 +51,12 @@
 
     <string name="menu_help">帮助</string>
     <string name="help_title">帮助</string>
-    <string name="help_step1">一、转动表冠，选中要走的棋子</string>
-    <string name="help_step2">二、点击屏幕，确认这枚棋子</string>
-    <string name="help_step3">三、转动表冠，选择落子的位置</string>
-    <string name="help_step4">四、点击屏幕，确认这一步棋</string>
-    <string name="help_cancel">向右滑动，取消并退回上一步</string>
-    <string name="help_menu">长按棋盘，打开对局菜单</string>
+    <!-- 每条压在十个字以内，一行放得下，不再折出孤零零的末字。 -->
+    <string name="help_step1">一、转表冠，选棋子</string>
+    <string name="help_step2">二、点屏幕，确认</string>
+    <string name="help_step3">三、转表冠，选落点</string>
+    <string name="help_step4">四、点屏幕，落子</string>
+    <string name="help_cancel">向右滑动，取消选子</string>
+    <string name="help_menu">长按棋盘，打开菜单</string>
     <string name="help_got_it">知道了</string>
 </resources>

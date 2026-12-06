@@ -63,6 +63,31 @@ class GameSearchSessionTest {
         }
     }
 
+    @Test fun busyCoversOnlyTheRunningSearch() = runBlocking {
+        withTimeout(5000) {
+            val session = GameSearchSession()
+            assertFalse(session.busy)
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val done = CompletableDeferred<Unit>()
+            session.search(this, compute = {
+                started.complete(Unit)
+                release.await()
+            }, applyResult = {}, finished = { done.complete(Unit) })
+            started.await()
+            assertTrue("裁决还在跑", session.busy)
+            release.complete(Unit)
+            done.await()
+            yield()
+            assertFalse("跑完之后不该再挡新的裁决", session.busy)
+
+            session.search(this, compute = { awaitCancellation() }, applyResult = {}, finished = {})
+            assertTrue(session.busy)
+            session.invalidate()
+            assertFalse("作废之后不该再挡新的裁决", session.busy)
+        }
+    }
+
     @Test fun returningToMenuCancelsSearchWithoutApplyingResult() = runBlocking {
         withTimeout(5000) {
             val session = GameSearchSession()
