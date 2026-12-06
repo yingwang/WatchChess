@@ -13,6 +13,12 @@ internal class GameSearchSession {
     private var job: Job? = null
     private val engineMutex = Mutex()
 
+    /**
+     * 还有一次求着或裁决没跑完。轮到玩家时那次补裁决不亮「思考中」，没有 aiThinking 可看，
+     * 就靠它挡住重复发起：后一次会把前一次取消，正在答话的引擎也会被一并杀掉重启。
+     */
+    val busy: Boolean get() = job?.isActive == true
+
     fun invalidate() {
         generation++
         job?.cancel()

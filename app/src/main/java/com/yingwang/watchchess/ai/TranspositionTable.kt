@@ -62,4 +62,20 @@ class TranspositionTable(private val maxSize: Int = 1_000_000) {
     }
 
     fun size(): Int = entryCount
+
+    /** 表里眼下存着的全部条目。只给单测用，要把两只数组整个扫一遍。 */
+    internal fun entries(): List<Entry> = (depthTable.asSequence() + alwaysTable.asSequence()).filterNotNull().toList()
+}
+
+/**
+ * 一个结点的着法都走完（没有截断）之后，它的分数该按哪一种存。
+ *
+ * [alpha] 与 [beta] 是进入这个结点时的窗口。分数不高于 alpha，说明每一着都没能抬过它，真实分数
+ * 只会更低或相等，是上界；不低于 beta 的是下界；严格落在窗口之内的才是准数。分数一律按红方算，
+ * 红方走的结点（取大）与黑方走的结点（取小）同样适用，跟 alphaBeta 开头的探测逻辑对得上。
+ */
+internal fun ttBound(score: Int, alpha: Int, beta: Int): TranspositionTable.EntryType = when {
+    score <= alpha -> TranspositionTable.EntryType.UPPER_BOUND
+    score >= beta -> TranspositionTable.EntryType.LOWER_BOUND
+    else -> TranspositionTable.EntryType.EXACT
 }

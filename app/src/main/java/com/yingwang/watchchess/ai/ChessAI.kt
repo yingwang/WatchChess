@@ -21,7 +21,8 @@ class ChessAI(
     private val timeLimit: Long = 5000,
     private val quiescenceDepth: Int = 3
 ) {
-    private val transpositionTable = TranspositionTable()
+    // internal 只为让单测能翻看表里存了什么。
+    internal val transpositionTable = TranspositionTable()
     private var nodesSearched = 0
     private var startTime = 0L
     private var shouldStop = false
@@ -126,7 +127,8 @@ class ChessAI(
         }
     }
 
-    private fun searchRoot(board: Board, depth: Int, alpha: Int, beta: Int): Pair<Move, Int>? {
+    // internal 只为让单测能拿一个指定的窗口直接搜。
+    internal fun searchRoot(board: Board, depth: Int, alpha: Int, beta: Int): Pair<Move, Int>? {
         var bestMove: Move? = null
         val isMaximizing = board.currentPlayer == PieceColor.RED
         var bestScore = if (isMaximizing) Int.MIN_VALUE else Int.MAX_VALUE
@@ -144,6 +146,8 @@ class ChessAI(
             newBoard.currentPlayer = board.currentPlayer.opposite()
 
             val score = alphaBeta(newBoard, depth - 1, currentAlpha, currentBeta, !isMaximizing, true)
+            // 搜到一半被叫停的那一着，分数是半成品，不拿来比。
+            if (shouldStop) break
 
             if (isMaximizing) {
                 if (score > bestScore) {
@@ -219,6 +223,7 @@ class ChessAI(
             val nullBoard = board.copy()
             nullBoard.currentPlayer = board.currentPlayer.opposite()
             val nullScore = alphaBeta(nullBoard, effectiveDepth - 1 - NULL_MOVE_REDUCTION, alpha, beta, !maximizing, false)
+            if (shouldStop) return 0
 
             if (maximizing && nullScore >= beta) return beta
             if (!maximizing && nullScore <= alpha) return alpha
@@ -250,9 +255,11 @@ class ChessAI(
                 var score = alphaBeta(newBoard, effectiveDepth - 1 - reduction, currentAlpha, currentBeta, false, true)
 
                 // Re-search at full depth if reduced search beats alpha
-                if (reduction > 0 && score > currentAlpha) {
+                if (reduction > 0 && score > currentAlpha && !shouldStop) {
                     score = alphaBeta(newBoard, effectiveDepth - 1, currentAlpha, currentBeta, false, true)
                 }
+                // 子结点搜到一半被叫停，分数是半成品：不拿来比，也不让它触发截断、记杀手着。
+                if (shouldStop) break
 
                 if (score > bestScore) {
                     bestScore = score
@@ -286,9 +293,10 @@ class ChessAI(
 
                 var score = alphaBeta(newBoard, effectiveDepth - 1 - reduction, currentAlpha, currentBeta, true, true)
 
-                if (reduction > 0 && score < currentBeta) {
+                if (reduction > 0 && score < currentBeta && !shouldStop) {
                     score = alphaBeta(newBoard, effectiveDepth - 1, currentAlpha, currentBeta, true, true)
                 }
+                if (shouldStop) break
 
                 if (score < bestScore) {
                     bestScore = score
@@ -308,7 +316,11 @@ class ChessAI(
         }
 
         // 中途停下的那一截分数是半成品（循环可能一着都没走完），存进置换表会带到下一步棋去。
-        if (!shouldStop) transpositionTable.store(hash, effectiveDepth, bestScore, TranspositionTable.EntryType.EXACT, bestMove)
+        if (shouldStop) return bestScore
+        // 着法走完没有截断，分数也未必是准数：落在进入这个结点时的窗口之外，它就只是一道界。
+        // 原先一律记成 EXACT，渴望窗口失败后的全窗口重搜、以及同一局里后面几步，都会把这道界
+        // 当准数取回去，于是按排序第一的着走，跟各着真实的好坏无关。
+        transpositionTable.store(hash, effectiveDepth, bestScore, ttBound(bestScore, alpha, beta), bestMove)
         return bestScore
     }
 

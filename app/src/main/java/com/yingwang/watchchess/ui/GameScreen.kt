@@ -1,11 +1,19 @@
 package com.yingwang.watchchess.ui
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Typeface
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.SoundPool
 import android.util.Log
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -33,6 +41,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -69,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material.Button
 import androidx.wear.compose.material.ButtonDefaults
+import androidx.wear.compose.foundation.lazy.AutoCenteringParams
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumnDefaults
 import androidx.wear.compose.foundation.lazy.ScalingLazyListScope
@@ -177,6 +187,16 @@ private const val PREF_HELP_SEEN = "help_seen"
 private const val PREF_ELAPSED = "elapsed_sec"
 /** 棋盘底下那行记谱停留多久，之后换回用时。 */
 private const val MOVE_BANNER_MS = 4000L
+/**
+ * 最后一着落下之后，终局页晚这么久才盖上来。原先同一刻就盖住棋盘，被将死的人看不到对方
+ * 走的是哪一步；先让那一步的圈和底下的记谱露一会儿。
+ */
+private const val GAME_OVER_SHEET_DELAY_MS = 1500L
+/**
+ * 选中一枚子之后，这么久之内再点屏幕不算数。第二段的第一个落点一进来就亮着，连点两下
+ * 或者转表冠时手掌擦一下屏幕，这一步就直接走出去了。
+ */
+private const val PICK_TAP_GUARD_MS = 300L
 private val ClockColor = Color(0xFFB5CCC4)
 private const val PREF_BGM_ON = "bgm_on"
 private const val PREF_SFX_ON = "sfx_on"
@@ -289,6 +309,31 @@ private class GameSounds(private val context: Context) {
     // 也是棋盘上真正会喊的那一句。
     private val sayCaptureId = pool.load(context, R.raw.say_capture, 1)
     private val sayCheckId = pool.load(context, R.raw.say_check, 1)
+
+    // 背景音乐按游戏声音标注，开始放之前先向系统要音频焦点。原先不要焦点，表上别的应用
+    // 正通过耳机放着音乐或播客时，一打开象棋两路声音就叠在一起，对方既不暂停也不压低。
+    private val appContext = context.applicationContext
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val bgmAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_GAME)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+    private val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        .setAudioAttributes(bgmAttributes)
+        .setOnAudioFocusChangeListener({ onFocusChange(it) }, Handler(Looper.getMainLooper()))
+        .build()
+    private var focusHeld = false
+    // 此刻界面要不要背景音乐：startBgm 置真，stopBgm 置假。焦点被短暂拿走又还回来时，
+    // 据此决定接不接着放，免得已经退出对局了它又自己响起来。
+    private var bgmWanted = false
+    // 耳机拔掉或蓝牙断开时系统发这条广播，音乐若不停就会改从表的扬声器外放。
+    private var noisyRegistered = false
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) stopBgm()
+        }
+    }
+
     // 背景音乐播放器。MediaPlayer 有个脾气：还没 start 过就 pause，它会报错进入 Error
     // 状态，之后再 start 也不出声。1.0.5 加了「退到后台就停音乐」，停在菜单页（音乐
     // 本来就没开始）时抬腕放腕一下就踩中这条，此后整局都没音乐，殿下 2026-09-26 发现
@@ -296,9 +341,13 @@ private class GameSounds(private val context: Context) {
     // 就把它丢掉，下次要放时重建一个。
     private var bgm: android.media.MediaPlayer? = createBgm()
 
+    // 带上 bgmAttributes 建播放器，焦点请求与实际出声才是同一种用途。会话号取不到时（返回 -1）
+    // 按 0 传，由系统自己生成，跟不带属性的那个 create 一样处理。
     private fun createBgm(): android.media.MediaPlayer? =
-        android.media.MediaPlayer.create(context, R.raw.background_music)?.apply {
-            isLooping = true; setVolume(0.15f, 0.15f)
+        android.media.MediaPlayer.create(
+            context, R.raw.background_music, bgmAttributes, audioManager.generateAudioSessionId().coerceAtLeast(0),
+        )?.apply {
+            isLooping = true; setVolume(BGM_VOLUME, BGM_VOLUME)
             setOnErrorListener { mp, what, extra ->
                 Log.w("WatchChess", "bgm error $what/$extra, recreating")
                 mp.release()
@@ -319,11 +368,55 @@ private class GameSounds(private val context: Context) {
     var bgmOn = prefs.getBoolean(PREF_BGM_ON, true)
 
     fun startBgm() {
+        bgmWanted = true
         if (!bgmOn) return
-        if (bgm == null) bgm = createBgm()
-        bgm?.start()
+        // 先拿到焦点再出声；拿不到（比如正在通话）就不放。
+        if (!focusHeld) {
+            focusHeld = audioManager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+        if (focusHeld) playBgm()
     }
-    fun stopBgm() { bgm?.let { if (it.isPlaying) it.pause() } }
+    /** 停音乐，同时交还焦点、撤掉耳机断开的监听。离开对局、退到后台、关掉开关都走这里。 */
+    fun stopBgm() {
+        bgmWanted = false
+        pauseBgm()
+        if (noisyRegistered) {
+            runCatching { appContext.unregisterReceiver(noisyReceiver) }
+            noisyRegistered = false
+        }
+        if (focusHeld) {
+            audioManager.abandonAudioFocusRequest(focusRequest)
+            focusHeld = false
+        }
+    }
+    private fun playBgm() {
+        if (bgm == null) bgm = createBgm()
+        // 音量每次都设回原值：压低过一次之后，焦点回来时要恢复。
+        bgm?.setVolume(BGM_VOLUME, BGM_VOLUME)
+        bgm?.start()
+        if (!noisyRegistered) {
+            val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            // 安卓 13 起动态注册要写明导不导出。这是系统广播，不导出照样收得到。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+                appContext.registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            else appContext.registerReceiver(noisyReceiver, filter)
+            noisyRegistered = true
+        }
+    }
+    private fun pauseBgm() { bgm?.let { if (it.isPlaying) it.pause() } }
+    private fun onFocusChange(change: Int) {
+        when (change) {
+            // 焦点还回来了：只在界面仍要音乐、开关也开着的时候接着放，音量回到原值。
+            AudioManager.AUDIOFOCUS_GAIN -> if (bgmWanted && bgmOn) playBgm()
+            // 导航播报这类短暂插话：压低就够，不必停。
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> bgm?.setVolume(BGM_DUCK_VOLUME, BGM_DUCK_VOLUME)
+            // 来电、语音助手这类短暂占用：先停，焦点回来再接着放。
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> pauseBgm()
+            // 别的应用开始放自己的音乐，长期拿走了焦点：停下并交还，不再自己接着放，
+            // 下次回到对局或重新打开音乐时再去要。
+            AudioManager.AUDIOFOCUS_LOSS -> stopBgm()
+        }
+    }
     fun toggleBgm(): Boolean {
         bgmOn = !bgmOn
         if (bgmOn) startBgm() else stopBgm()
@@ -337,9 +430,20 @@ private class GameSounds(private val context: Context) {
     }
     fun playMove() { if (sfxOn) pool.play(moveId, 0.6f, 0.6f, 1, 0, 1f) }
     fun playCapture() { if (sfxOn) pool.play(captureId, 0.8f, 0.8f, 1, 0, 1f) }
-    fun sayCapture() { if (sfxOn) pool.play(sayCaptureId, 1f, 1f, 2, 0, 1f) }
-    fun sayCheck() { if (sfxOn) pool.play(sayCheckId, 1f, 1f, 2, 0, 1f) }
-    fun release() { bgm?.release(); bgm = null; pool.release() }
+    fun sayCapture() { if (sfxOn) pool.play(sayCaptureId, SAY_CAPTURE_VOLUME, SAY_CAPTURE_VOLUME, 2, 0, 1f) }
+    fun sayCheck() { if (sfxOn) pool.play(sayCheckId, SAY_CHECK_VOLUME, SAY_CHECK_VOLUME, 2, 0, 1f) }
+    fun release() { stopBgm(); bgm?.release(); bgm = null; pool.release() }
+
+    private companion object {
+        const val BGM_VOLUME = 0.15f
+        const val BGM_DUCK_VOLUME = 0.05f
+        // 人声报子原先按 1.0 放，而两段录音的峰值本就接近满幅，比落子声响出十几分贝，
+        // 在手腕的扬声器上最扎耳。量过四个文件出声部分的均方根：落子 0.096，吃子 0.168，
+        // 「吃」0.324，「将军」0.265。落子声按 0.6 放，出来约 0.058；两句人声各按下面的
+        // 系数放，出来也落在 0.058 上下，跟落子声同一档。
+        const val SAY_CAPTURE_VOLUME = 0.18f
+        const val SAY_CHECK_VOLUME = 0.22f
+    }
 }
 
 // ── Root ───────────────────────────────────────────────────────────────────
@@ -366,6 +470,8 @@ fun GameScreen() {
     var gameOverReason by remember { mutableStateOf<Int?>(null) }
     // 终局页点了「查看棋盘」就收起；再点一下棋盘它又回来。
     var resultDismissed by remember { mutableStateOf(false) }
+    // 终局之后过了 GAME_OVER_SHEET_DELAY_MS，终局页才出来。
+    var sheetDelayDone by remember { mutableStateOf(false) }
     // 刚走的那一着的记谱。走完在棋盘底下停几秒，回到前台时再显示一次，抬腕就知道局面。
     var lastMoveText by remember { mutableStateOf<String?>(null) }
     var moveBanner by remember { mutableStateOf<String?>(null) }
@@ -379,6 +485,8 @@ fun GameScreen() {
     var showHelp by remember { mutableStateOf(false) }
     var cursorIdx by remember { mutableIntStateOf(0) }
     var cancelledPiece by remember { mutableStateOf<Position?>(null) }
+    // 上一次选中棋子的时刻（uptime 毫秒），见 PICK_TAP_GUARD_MS。
+    var pickedAtMs by remember { mutableLongStateOf(0L) }
     // 这一局里每个局面走过哪些着法。键是局面本身，值是从这个局面走出去过的着法。
     // 引擎是死的，同一个局面会照原样再走一遍，两边来回推就卡住了，所以记下来让它换一着。
     // 只在本局有效，开新局清空。
@@ -467,6 +575,13 @@ fun GameScreen() {
     LaunchedEffect(foreground) {
         if (foreground && screen == "game" && lastMoveText != null) { moveBanner = lastMoveText; bannerTick++ }
     }
+    // 终局页晚一点出来，先让最后那一着的圈和底下的记谱被看见。这段时间里棋已经下完，
+    // 点和转本来就不动棋（见 onConfirm、onRotary），点棋盘也只是叫终局页回来。
+    // 结局一清空（再来一局、悔棋）就复位，下一次终局重新等。
+    LaunchedEffect(gameOverMsg) {
+        sheetDelayDone = false
+        if (gameOverMsg != null) { delay(GAME_OVER_SHEET_DELAY_MS); sheetDelayDone = true }
+    }
 
     fun startGame(difficulty: Int, side: PieceColor) {
         searches.invalidate()
@@ -506,10 +621,17 @@ fun GameScreen() {
 
     fun aiMove() {
         if (gameOverMsg != null || aiThinking || screen != "game" || !foreground) return
+        // 轮到玩家时这一次只是补一次裁决（恢复存档、回到前台、轻点重试），电脑并不在想棋。
+        // 原先照样置 aiThinking，冷启动那一两秒顶上写「思考中」，光标不出现，点和转都不理。
+        // 现在让它在后台静默跑完，不改状态行，也不挡输入；人若抢先走了一步，新的那次求着会
+        // 把它作废，结果不会落到新局面上。已经有一次在跑就不再起第二次：冷启动时恢复存档与
+        // 引擎热好会各触发一次，后一次若把前一次取消，正在答话的引擎会被杀掉再重启一遍。
+        val verdictOnly = board.currentPlayer == playerColor
+        if (verdictOnly && searches.busy) return
         // 这一次是不是在重试。重试时引擎仍裁决不了，就改由本地判，见 settleVerdict。
         val retrying = retryNeeded
         retryNeeded = false
-        aiThinking = true
+        if (!verdictOnly) aiThinking = true
         val searchBoard = board
         val searchHistory = moveHistory.toList()
         val fallbackAi = ai
@@ -627,6 +749,7 @@ fun GameScreen() {
         val piece = board.getPiece(pos)
         if (piece != null && piece.color == board.currentPlayer) {
             selectedPos = pos; legalMoves = board.getAllLegalMoves().filter { it.from == pos }; vibrate(context, 15)
+            pickedAtMs = SystemClock.uptimeMillis()
         } else { selectedPos = null; legalMoves = emptyList() }
     }
 
@@ -737,6 +860,8 @@ fun GameScreen() {
     fun onConfirm() {
         if (aiThinking || gameOverMsg != null || showHelp) return
         if (retryNeeded) { aiMove(); return }
+        // 刚选中棋子的那一小会儿里再点不算数：第一个落点一进来就亮着，连点两下会直接落子。
+        if (selectedPos != null && SystemClock.uptimeMillis() - pickedAtMs < PICK_TAP_GUARD_MS) return
         onTap(cursorPos ?: return)
     }
 
@@ -765,16 +890,26 @@ fun GameScreen() {
         )
     } else {
         val over = gameOverMsg
+        // 这一行只跟实际轮到谁走。轮到电脑而 aiThinking 还没置上的那一两秒（抬腕回来引擎
+        // 正在冷启动）也按电脑在想写，原先会落到下面写成「轮到你」。引擎裁决失败、停在电脑
+        // 回合时留空：棋盘中间的暂停提示已经说清楚了，这里再写「轮到你」就跟实际相反。
+        val computerTurn = over == null && board.currentPlayer != playerColor
+        val computerThinking = aiThinking || (computerTurn && !retryNeeded)
         // 棋盘顶上那行随操作变：轮到你、选择落点、对手思考中、将军，终局后是结果。
         val statusLabel = when {
             over != null -> stringResource(over)
-            aiThinking -> stringResource(R.string.thinking, stringResource(DIFFICULTIES[diffIdx].nameRes))
+            computerThinking -> stringResource(R.string.thinking, stringResource(DIFFICULTIES[diffIdx].nameRes))
+            computerTurn -> ""
             selectedPos != null -> stringResource(R.string.status_pick_square)
             board.isInCheck(board.currentPlayer) -> stringResource(R.string.status_check)
             else -> stringResource(R.string.status_your_move)
         }
-        BackHandler(enabled = over != null && !resultDismissed) { resultDismissed = true }
-        val sheetShowing = over != null && !resultDismissed && !showMenu
+        // 终局页该不该出来。菜单或帮助开着时它让开：不接管右滑，也不进入组合去抢表冠焦点。
+        // 原先这里只看菜单，帮助层底下的终局页照样组合进来把焦点拿走，右滑也先被它截去。
+        val sheetDue = over != null && !resultDismissed && !showMenu && !showHelp
+        // 真正画出来还要等终局后那一小段延时；延时里右滑同样当「查看棋盘」，不至于直接退出应用。
+        val sheetShowing = sheetDue && sheetDelayDone
+        BackHandler(enabled = sheetDue) { resultDismissed = true }
         Box(Modifier.fillMaxSize()) {
             // Board layer
             BoardCanvas(
@@ -788,7 +923,7 @@ fun GameScreen() {
                 flipped = playerColor == PieceColor.BLACK,
                 playerColor = playerColor,
                 topLabel = statusLabel,
-                topHighlight = aiThinking,
+                topHighlight = computerThinking,
                 // 底下那行平时是用时，刚走完一着的几秒里换成记谱，颜色跟棋盘上的圈一样：自己绿，对方蓝。
                 bottomLabel = moveBanner ?: "%d:%02d".format(elapsedSec / 60, elapsedSec % 60),
                 bottomColor = when {
@@ -809,6 +944,7 @@ fun GameScreen() {
                     elapsedSec = elapsedSec,
                     moveCount = moveCount,
                     canUndo = !aiThinking && undoHistorySize(moveHistory, playerColor) != null,
+                    gameOver = over != null,
                     bgmOn = bgmOn,
                     sfxOn = sfxOn,
                     onToggleBgm = { bgmOn = sounds.toggleBgm() },
@@ -869,11 +1005,16 @@ private fun MainMenu(onPick: (Int) -> Unit, selectedIdx: Int) {
     }
 }
 
-/** 第二屏：执红还是执黑。右滑退回去改难度。 */
+/**
+ * 第二屏：执红还是执黑。右滑退回去改难度。
+ *
+ * 列表默认让第二项居中，这一屏只有两项，于是「执黑」被放大摆在正中，像是默认选项，
+ * 「执红」反倒缩在上方。改成从第一项「执红」居中起步，两项都完整可见。
+ */
 @Composable
 private fun SideMenu(onPick: (PieceColor) -> Unit, onBack: () -> Unit) {
     BackHandler(enabled = true) { onBack() }
-    MenuScaffold {
+    MenuScaffold(initialCenterItem = 0) {
         item { WatchButton(stringResource(R.string.side_red), onClick = { onPick(PieceColor.RED) }) }
         item { WatchButton(stringResource(R.string.side_black), onClick = { onPick(PieceColor.BLACK) }) }
     }
@@ -896,10 +1037,13 @@ private fun SideMenu(onPick: (PieceColor) -> Unit, onBack: () -> Unit) {
  * 到正中，不会卡在边上。
  *
  * 表冠仍旧自己接：ScalingLazyListState 也是一个 ScrollableState，scrollBy 照用。
+ *
+ * [initialCenterItem] 是打开时居中的那一项。列表默认只能往回滚到第二项居中，要让第一项
+ * 居中，自动居中的留白也得按第一项来留，所以两处一起设。
  */
 @Composable
-private fun MenuScaffold(content: ScalingLazyListScope.() -> Unit) {
-    val listState = rememberScalingLazyListState()
+private fun MenuScaffold(initialCenterItem: Int = 1, content: ScalingLazyListScope.() -> Unit) {
+    val listState = rememberScalingLazyListState(initialCenterItemIndex = initialCenterItem)
     val focus = remember { FocusRequester() }
     val rotaryEvents = remember { Channel<Float>(Channel.UNLIMITED) }
     LaunchedEffect(listState) {
@@ -919,6 +1063,7 @@ private fun MenuScaffold(content: ScalingLazyListScope.() -> Unit) {
             verticalArrangement = Arrangement.spacedBy(6.dp),
             contentPadding = scrollPadding(),
             scalingParams = edgeFadeParams(),
+            autoCentering = AutoCenteringParams(itemIndex = minOf(initialCenterItem, 1)),
             modifier = Modifier
                 .fillMaxSize()
                 .background(MenuBg)
@@ -998,6 +1143,8 @@ private fun InGameMenu(
     elapsedSec: Int,
     moveCount: Int,
     canUndo: Boolean,
+    /** 棋已经下完。这时「新局」不再问「这盘棋会丢掉」，直接去挑难度。 */
+    gameOver: Boolean,
     bgmOn: Boolean,
     sfxOn: Boolean,
     onToggleBgm: () -> Unit,
@@ -1007,65 +1154,97 @@ private fun InGameMenu(
     onHelp: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    // 两行字加按钮竖着排，比这块圆屏高，所以让它能滚，并且把表冠接上去滚，跟棋盘那边
-    // 同一套手势。上下各留一段空白，好让首尾两项都能滚到屏幕中间，不至于卡在圆边上。
-    val listState = rememberScalingLazyListState()
     val menuFocus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     var page by remember { mutableStateOf(MenuPage.MAIN) }
-    LaunchedEffect(Unit) { menuFocus.requestFocus() }
+    // 主页上「新局」被点下时，它的中心离屏幕中线多远（像素，向下为正）。确认页把安全的
+    // 「继续下」摆到同一处，手指原地误连点落在它上面，这盘棋不会丢。
+    var newGameAt by remember { mutableIntStateOf(0) }
+    // 每换一页，下面那一整块连同可获焦的列表都重建，焦点要重新要一次，否则表冠滚不动。
+    LaunchedEffect(page) { menuFocus.requestFocus() }
     // 右滑从子页回主页，再滑才关菜单。
     BackHandler(enabled = page != MenuPage.MAIN) { page = MenuPage.MAIN }
 
-    Scaffold(positionIndicator = { PositionIndicator(scalingLazyListState = listState) }) {
-        Box(
-            Modifier.fillMaxSize().background(Color(0xF0000000)).clickable { onDismiss() },
-            contentAlignment = Alignment.Center,
-        ) {
-            ScalingLazyColumn(
-                state = listState,
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = scrollPadding(),
-                scalingParams = edgeFadeParams(),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .onRotaryScrollEvent {
-                        scope.launch { listState.scrollBy(it.verticalScrollPixels) }
-                        true
-                    }
-                    .focusRequester(menuFocus)
-                    .focusable(),
+    // 每一页各用一份滚动状态，换页就复位。原先三页共用一份，进子页时仍按主页的下标居中：
+    // 在主页滚到「新局」再点进去，确认页的问句和「这盘棋会丢掉」被挤到圆屏上缘淡没了，
+    // 声音页的标题和「音乐」开关也一样。现在每页都从标题在上、第一个按钮居中的位置起步。
+    key(page) {
+        // 两行字加按钮竖着排，比这块圆屏高，所以让它能滚，并且把表冠接上去滚，跟棋盘那边
+        // 同一套手势。上下各留一段空白，好让首尾两项都能滚到屏幕中间，不至于卡在圆边上。
+        //
+        // 确认页的「继续下」照「新局」刚才的位置摆，但不高于正中，免得标题被顶出去；
+        // 「新局」排在它下面一格，也就不会落在手指刚按过的地方。
+        val confirm = page == MenuPage.CONFIRM_NEW
+        val listState = rememberScalingLazyListState(
+            initialCenterItemIndex = 1,
+            initialCenterItemScrollOffset = if (confirm) -newGameAt.coerceAtLeast(0) else 0,
+        )
+        Scaffold(positionIndicator = { PositionIndicator(scalingLazyListState = listState) }) {
+            Box(
+                Modifier.fillMaxSize().background(Color(0xF0000000)).clickable { onDismiss() },
+                contentAlignment = Alignment.Center,
             ) {
-                when (page) {
-                    MenuPage.MAIN -> {
-                        item {
-                            val min = elapsedSec / 60; val sec = elapsedSec % 60
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CenteredLine(diffName, MenuHeading, 13.sp)
-                                CenteredLine(
-                                    stringResource(R.string.clock_moves, min, sec, moveCount + 1),
-                                    Color(0xAAFFFFFF), 11.sp,
-                                )
-                            }
+                ScalingLazyColumn(
+                    state = listState,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    contentPadding = scrollPadding(),
+                    scalingParams = edgeFadeParams(),
+                    // 确认页要能往回滚到标题居中，「继续下」才挪得到正中以下。
+                    autoCentering = AutoCenteringParams(itemIndex = if (confirm) 0 else 1),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .onRotaryScrollEvent {
+                            scope.launch { listState.scrollBy(it.verticalScrollPixels) }
+                            true
                         }
-                        item { WatchButton(stringResource(R.string.menu_resume), onDismiss) }
-                        item { WatchButton(stringResource(R.string.menu_undo), onUndo, enabled = canUndo) }
-                        item { WatchButton(stringResource(R.string.menu_new_game), { page = MenuPage.CONFIRM_NEW }) }
-                        item { WatchButton(stringResource(R.string.menu_sound_settings), { page = MenuPage.SOUND }) }
-                        item { WatchButton(stringResource(R.string.menu_help), onHelp) }
-                    }
-                    MenuPage.SOUND -> {
-                        item { CenteredLine(stringResource(R.string.menu_sound_settings), MenuHeading, 13.sp) }
-                        item { WatchButton(stringResource(R.string.menu_music, stringResource(if (bgmOn) R.string.state_on else R.string.state_off)), onToggleBgm) }
-                        item { WatchButton(stringResource(R.string.menu_sound, stringResource(if (sfxOn) R.string.state_on else R.string.state_off)), onToggleSfx) }
-                        item { WatchButton(stringResource(R.string.menu_back), { page = MenuPage.MAIN }) }
-                    }
-                    MenuPage.CONFIRM_NEW -> {
-                        item { CenteredLine(stringResource(R.string.new_game_confirm), MenuHeading, 13.sp) }
-                        item { CenteredLine(stringResource(R.string.new_game_lost), Color(0xAAFFFFFF), 11.sp) }
-                        item { WatchButton(stringResource(R.string.menu_new_game), onNewGame) }
-                        item { WatchButton(stringResource(R.string.new_game_keep), onDismiss) }
+                        .focusRequester(menuFocus)
+                        .focusable(),
+                ) {
+                    when (page) {
+                        MenuPage.MAIN -> {
+                            item {
+                                val min = elapsedSec / 60; val sec = elapsedSec % 60
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    CenteredLine(diffName, MenuHeading, 13.sp)
+                                    CenteredLine(
+                                        stringResource(R.string.clock_moves, min, sec, moveCount + 1),
+                                        Color(0xAAFFFFFF), 11.sp,
+                                    )
+                                }
+                            }
+                            item { WatchButton(stringResource(R.string.menu_resume), onDismiss) }
+                            item { WatchButton(stringResource(R.string.menu_undo), onUndo, enabled = canUndo) }
+                            item(key = NEW_GAME_KEY) {
+                                WatchButton(stringResource(R.string.menu_new_game), {
+                                    if (gameOver) onNewGame()
+                                    else {
+                                        newGameAt = listState.layoutInfo.visibleItemsInfo
+                                            .firstOrNull { it.key == NEW_GAME_KEY }?.offset ?: 0
+                                        page = MenuPage.CONFIRM_NEW
+                                    }
+                                })
+                            }
+                            item { WatchButton(stringResource(R.string.menu_sound_settings), { page = MenuPage.SOUND }) }
+                            item { WatchButton(stringResource(R.string.menu_help), onHelp) }
+                        }
+                        MenuPage.SOUND -> {
+                            item { CenteredLine(stringResource(R.string.menu_sound_settings), MenuHeading, 13.sp) }
+                            item { WatchButton(stringResource(R.string.menu_music, stringResource(if (bgmOn) R.string.state_on else R.string.state_off)), onToggleBgm) }
+                            item { WatchButton(stringResource(R.string.menu_sound, stringResource(if (sfxOn) R.string.state_on else R.string.state_off)), onToggleSfx) }
+                            item { WatchButton(stringResource(R.string.menu_back), { page = MenuPage.MAIN }) }
+                        }
+                        MenuPage.CONFIRM_NEW -> {
+                            // 问句和后果并成一项，跟主页头上那两行一样，整块落在「继续下」上方。
+                            item {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    CenteredLine(stringResource(R.string.new_game_confirm), MenuHeading, 13.sp)
+                                    CenteredLine(stringResource(R.string.new_game_lost), Color(0xAAFFFFFF), 11.sp)
+                                }
+                            }
+                            item { WatchButton(stringResource(R.string.new_game_keep), onDismiss) }
+                            item { WatchButton(stringResource(R.string.menu_new_game), onNewGame) }
+                        }
                     }
                 }
             }
@@ -1074,6 +1253,7 @@ private fun InGameMenu(
 }
 
 private enum class MenuPage { MAIN, SOUND, CONFIRM_NEW }
+private const val NEW_GAME_KEY = "new_game"
 
 // ── Game Over ──────────────────────────────────────────────────────────────
 
@@ -1087,7 +1267,10 @@ private enum class MenuPage { MAIN, SOUND, CONFIRM_NEW }
  */
 @Composable
 private fun GameOverSheet(title: String, detail: String, onPlayAgain: () -> Unit, onViewBoard: () -> Unit) {
-    val listState = rememberScalingLazyListState()
+    // 打开时让「再来一局」居中。结果与缘由并成它上方的一项，整块落在上半屏；「查看棋盘」
+    // 紧挨在下面。原先第二项（缘由那行）居中，两个按钮都压在下半屏，「查看棋盘」几乎
+    // 淡没在下缘。
+    val listState = rememberScalingLazyListState(initialCenterItemIndex = 1)
     val focus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     LaunchedEffect(Unit) { focus.requestFocus() }
@@ -1109,8 +1292,12 @@ private fun GameOverSheet(title: String, detail: String, onPlayAgain: () -> Unit
                     .focusRequester(focus)
                     .focusable(),
             ) {
-                item { CenteredLine(title, Color.White, 18.sp) }
-                if (detail.isNotEmpty()) item { CenteredLine(detail, Color(0xAAFFFFFF), 11.sp) }
+                item {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CenteredLine(title, Color.White, 18.sp)
+                        if (detail.isNotEmpty()) CenteredLine(detail, Color(0xAAFFFFFF), 11.sp)
+                    }
+                }
                 item { WatchButton(stringResource(R.string.gameover_play_again), onPlayAgain, selected = true) }
                 item { WatchButton(stringResource(R.string.gameover_view_board), onViewBoard) }
             }
@@ -1148,7 +1335,11 @@ private fun CenteredLine(text: String, color: Color, fontSize: TextUnit) {
 private fun HelpOverlay(onDismiss: () -> Unit) {
     // 四条说明改成完整短句之后比原来长，窄的那几款表上会折行，折完就顶到圆边外头去了。
     // 所以跟对局菜单一样让它能滚，表冠也接上，手势前后一致。
-    val listState = rememberScalingLazyListState()
+    //
+    // 打开时让第三条居中。原先默认第一条居中，标题以上三分之一是空的，讲右滑和长按的那两行
+    // 连同「知道了」都淡没在下缘，而整张卡点一下就关，第一次开局的人多半看不到长按菜单。
+    // 现在标题落在上半屏，四条步骤和那两行提示开屏就都看得见。
+    val listState = rememberScalingLazyListState(initialCenterItemIndex = 3)
     val focus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     LaunchedEffect(Unit) { focus.requestFocus() }
@@ -1178,8 +1369,17 @@ private fun HelpOverlay(onDismiss: () -> Unit) {
                 item { HelpLine(stringResource(R.string.help_step2)) }
                 item { HelpLine(stringResource(R.string.help_step3)) }
                 item { HelpLine(stringResource(R.string.help_step4)) }
-                item { HelpLine(stringResource(R.string.help_cancel), Color(0x99FFFFFF), 11.sp) }
-                item { HelpLine(stringResource(R.string.help_menu), Color(0x99FFFFFF), 11.sp) }
+                // 两行提示并成一项：列表按每一项靠近中线的那条边决定缩放淡出，分开放时
+                // 后一行总比前一行淡一截，长按菜单那一行偏偏是最要紧的。
+                item {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        HelpLine(stringResource(R.string.help_cancel), Color(0x99FFFFFF), 11.sp)
+                        HelpLine(stringResource(R.string.help_menu), Color(0x99FFFFFF), 11.sp)
+                    }
+                }
                 item { WatchButton(stringResource(R.string.help_got_it), onDismiss) }
             }
         }
@@ -1267,7 +1467,6 @@ private fun BoardCanvas(
         val ox = (size.width - bw) / 2f; val oy = (size.height - bh) / 2f
 
         drawBoard(ox, oy, cell, paints.board)
-        drawSelection(ox, oy, cell, selectedPos, flipped)
         drawLegalMoves(ox, oy, cell, legalMoves, flipped)
         drawPieces(ox, oy, cell, pieces, flipped, paints.piece)
         drawCaptured(ox, cell, captured, paints.captured)
@@ -1276,7 +1475,11 @@ private fun BoardCanvas(
             drawMoveMarker(ox, oy, cell, it,
                 if (it.piece.color == playerColor) OwnMoveColor else OpponentMoveColor, flipped)
         }
-        drawCursor(ox, oy, cell, cursorPos, pickingDestination, flipped)
+        // 选中圈和可吃的子都压在棋子与上一步的蓝圈之后画：对方刚走过来的那枚子往往正是能吃的，
+        // 不能被盖住；选中的子此时光标已移到落点上，不会跟光标叠在一起。
+        drawSelection(ox, oy, cell, selectedPos, flipped)
+        drawCaptureTargets(ox, oy, cell, legalMoves, flipped)
+        drawCursor(ox, oy, cell, cursorPos, pickingDestination, cursorPos?.let { board.getPiece(it) } != null, flipped)
 
         if (inCheck && !gameOver && pauseMsg == null)
             drawCheckGlow(ox, oy, cell, board, flipped)
@@ -1345,16 +1548,37 @@ private fun DrawScope.drawPieces(ox: Float, oy: Float, c: Float, pieces: List<Pi
     }
 }
 
+/**
+ * 已选中的那枚子，外面描一道绿圈。
+ *
+ * 原先画在棋子底下、线宽 2.5 像素，被棋子盖得只在外缘露出一两像素。现在跟可吃圈一样
+ * 画在棋子之上，线宽也一并加到 3。
+ */
 private fun DrawScope.drawSelection(ox: Float, oy: Float, c: Float, pos: Position?, flipped: Boolean) {
     if (pos == null) return
-    drawCircle(SelectedRing, c * 0.47f, Offset(ox + flipCol(pos.col, flipped) * c, oy + flipRow(pos.row, flipped) * c), style = Stroke(2.5f))
+    drawCircle(SelectedRing, c * 0.47f, Offset(ox + flipCol(pos.col, flipped) * c, oy + flipRow(pos.row, flipped) * c), style = Stroke(3f))
 }
 
+/** 空着的合法落点：一个小绿点。可吃的子另由 drawCaptureTargets 在棋子之上画圈。 */
 private fun DrawScope.drawLegalMoves(ox: Float, oy: Float, c: Float, moves: List<Move>, flipped: Boolean) {
     for (m in moves) {
+        if (m.capturedPiece != null) continue
         val ctr = Offset(ox + flipCol(m.to.col, flipped) * c, oy + flipRow(m.to.row, flipped) * c)
-        if (m.capturedPiece != null) drawCircle(SelectedRing, c * 0.47f, ctr, style = Stroke(2f))
-        else drawCircle(LegalDot, c * 0.14f, ctr)
+        drawCircle(LegalDot, c * 0.14f, ctr)
+    }
+}
+
+/**
+ * 选落点时能吃的子，外面描一道绿圈。
+ *
+ * 原先这道圈画在棋子底下、线宽 2 像素，被棋子盖得只露出一像素多，贴在黑子的墨圈外面
+ * 基本分辨不出，转表冠之前看不出哪几枚子能吃。现在画在棋子之上，线也加粗到跟光标相近。
+ */
+private fun DrawScope.drawCaptureTargets(ox: Float, oy: Float, c: Float, moves: List<Move>, flipped: Boolean) {
+    for (m in moves) {
+        if (m.capturedPiece == null) continue
+        val ctr = Offset(ox + flipCol(m.to.col, flipped) * c, oy + flipRow(m.to.row, flipped) * c)
+        drawCircle(SelectedRing, c * 0.47f, ctr, style = Stroke(3f))
     }
 }
 
@@ -1362,11 +1586,19 @@ private fun DrawScope.drawLegalMoves(ox: Float, oy: Float, c: Float, moves: List
  * 表冠光标。画在棋子之上，好让被亮的那个子一眼看得出来。
  * 挑子那一段画一圈粗环；挑落点那一段在绿点上再叠一个实心点，与旁边没被选中的
  * 落点区分开。
+ *
+ * 落点上有子（要吃的那枚）时不画实心点：那个点正好盖住整个字，看不清要吃的是車还是卒。
+ * 改为把棋子的内圈描成绿色，字露在里面，外面那道可吃的绿圈照旧，跟别的可吃子分得开。
  */
-private fun DrawScope.drawCursor(ox: Float, oy: Float, c: Float, pos: Position?, pickingDestination: Boolean, flipped: Boolean) {
+private fun DrawScope.drawCursor(
+    ox: Float, oy: Float, c: Float, pos: Position?, pickingDestination: Boolean, onPiece: Boolean, flipped: Boolean,
+) {
     if (pos == null) return
     val ctr = Offset(ox + flipCol(pos.col, flipped) * c, oy + flipRow(pos.row, flipped) * c)
-    if (pickingDestination) {
+    if (pickingDestination && onPiece) {
+        // 0.43 是棋子半径，0.80 是 drawPieces 里内圈的比例，两者相乘正落在字外、内圈上。
+        drawCircle(CursorRing, c * 0.43f * 0.80f, ctr, style = Stroke(2.5f))
+    } else if (pickingDestination) {
         drawCircle(CursorRing, c * 0.20f, ctr)
         drawCircle(CursorRing, c * 0.40f, ctr, style = Stroke(2.5f))
     } else {
@@ -1429,7 +1661,7 @@ private fun DrawScope.drawCaptured(ox: Float, c: Float, captured: List<Piece>, t
  * 档位是因为她那天下到一半问过「不知道是选的什么水平」，那说明这个信息本来就缺；
  * 时间是她自己说最想看的。步数留在长按的菜单里，它不像前两样那样随时需要瞄一眼。
  *
- * 圆屏上下各只剩四十来像素，而且越往两边越窄，所以只写一行、居中、字压得小。
+ * 圆屏上下各只剩四十来像素，而且越往两边越窄，所以只写一行、居中，长了就按弦长收字。
  * 引擎思考时顺手把状态并进档位那一行，原先那个右上角的小黄点就不必了。
  */
 /**
@@ -1499,7 +1731,9 @@ private fun DrawScope.drawStatusLines(
     statusPaint: android.graphics.Paint,
 ) {
     fun paint(color: Int) = statusPaint.apply {
-        textSize = c * 0.46f * fontScale
+        // 原先是 0.46 格，在表上折合约 7dp，而棋盘上下的空当还有一倍以上的余量，抬腕一瞥
+        // 读不清「轮到你」「选择落点」。提到 0.7 格；过长的英文由 drawTextFitted 按弦长收回去。
+        textSize = c * 0.70f * fontScale
         textAlign = android.graphics.Paint.Align.CENTER
         typeface = Typeface.SANS_SERIF
         isAntiAlias = true
@@ -1508,8 +1742,12 @@ private fun DrawScope.drawStatusLines(
 
     // 棋盘的木底比格线本身还各外扩半格，所以这里以它的外缘为界
     val boardPad = c * 0.48f
-    drawTextFitted(topLabel, 0f, boardTop - boardPad, paint(if (topHighlight) 0xFFE5D3A0.toInt() else 0xFFB5CCC4.toInt()), round)
-    drawTextFitted(bottomLabel, boardTop + boardHeight + boardPad, size.height, paint(bottomColor), round)
+    // 基准字号提高之后，收字的下限相应放低，最小能收到的绝对字号仍跟原先一样
+    // （0.7 × 0.4 约等于 0.46 × 0.6）。不放低的话，系统字号调到最大时「Beginner · thinking」
+    // 收到下限仍比弦长宽，两头会探到圆外。
+    val minScale = 0.4f
+    drawTextFitted(topLabel, 0f, boardTop - boardPad, paint(if (topHighlight) 0xFFE5D3A0.toInt() else 0xFFB5CCC4.toInt()), round, minScale)
+    drawTextFitted(bottomLabel, boardTop + boardHeight + boardPad, size.height, paint(bottomColor), round, minScale)
 }
 
 /**
